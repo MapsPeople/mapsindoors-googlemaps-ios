@@ -30,7 +30,7 @@ public class GoogleMapProvider: MPMapProvider, @unchecked Sendable {
 
     var renderer: Renderer?
     private var _routeRenderer: GMRouteRenderer?
-    private var tileProvider: GMTileProvider?
+    private(set) var tileProvider: GMTileProvider?
 
     /// Tracks the in-flight render so a new `setViewModels` can cancel and
     /// await its predecessor before starting. Main-actor isolated so the
@@ -47,6 +47,7 @@ public class GoogleMapProvider: MPMapProvider, @unchecked Sendable {
 
     @MainActor
     public func setTileProvider(tileProvider: MPTileProvider) async {
+        // Removes the previous venue's tiles also when the new venue has none.
         self.tileProvider?.map = nil
         self.tileProvider = GMTileProvider(provider: tileProvider)
         self.tileProvider?.map = mapView
@@ -67,6 +68,9 @@ public class GoogleMapProvider: MPMapProvider, @unchecked Sendable {
     private var googleApiKey: String?
 
     private var mapViewDelegate: GoogleMapViewDelegate?
+
+    /// The view in `mapView` that the SDK's controls go in, reachable by assistive technology (SPEX-2938).
+    private var mapControlsView: GMControlsView?
 
     public var positionPresenter: MPPositionPresenter
 
@@ -98,6 +102,8 @@ public class GoogleMapProvider: MPMapProvider, @unchecked Sendable {
             mapView.delegate = mapViewDelegate
             return mapViewDelegate
         }
+
+        mapControlsView = mpOnMainSync("GoogleMapProvider.init") { GMControlsView.installed(in: mapView) }
 
         // Before the map has drawn anything. This is what hides Google's own POI icons, and it is a
         // bundled JSON file, so there is nothing to wait for. Left to its old trigger
@@ -159,12 +165,16 @@ public class GoogleMapProvider: MPMapProvider, @unchecked Sendable {
     }
 
     // `mapView` is main-actor state behind a non-isolated public surface; see `mpOnMainSync`.
+    /// Whether Google's own elements on the map (its markers) are hidden from assistive technology, `true` by
+    /// default. The SDK's controls are reachable either way; see ``GMControlsView``.
     public var mpAccessibilityElementsHidden: Bool {
         get {
-            mpOnMainSync("GoogleMapProvider.mpAccessibilityElementsHidden") { mapView?.accessibilityElementsHidden ?? true }
+            mpOnMainSync("GoogleMapProvider.mpAccessibilityElementsHidden") {
+                mapView == nil ? true : mapControlsView?.hostHidesMapElements ?? true
+            }
         }
         set {
-            mpOnMainSync("GoogleMapProvider.mpAccessibilityElementsHidden") { mapView?.accessibilityElementsHidden = newValue }
+            mpOnMainSync("GoogleMapProvider.mpAccessibilityElementsHidden") { mapControlsView?.setHostHidesMapElements(newValue) }
         }
     }
 
@@ -500,5 +510,13 @@ public class GoogleMapProvider: MPMapProvider, @unchecked Sendable {
             await renderer?.setIsModel2DEnabled(solutionModules.contains("2dmodels"))
             await renderer?.setIsFloorPlanEnabled(solutionModules.contains("floorplan"))
         }
+    }
+}
+
+extension GoogleMapProvider: MPMapControlsHost {
+    /// `GMSMapView` hides what is inside it from assistive technology, so the SDK's controls go in a view of their
+    /// own in it, which stays reachable (SPEX-2938).
+    @MainActor public var controlsView: UIView? {
+        mapView == nil ? nil : mapControlsView
     }
 }

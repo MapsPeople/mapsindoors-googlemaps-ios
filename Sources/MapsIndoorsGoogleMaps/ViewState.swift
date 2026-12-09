@@ -101,15 +101,37 @@ actor ViewState {
     /// them. Read by the tests, which otherwise could not tell what a view model caused.
     nonisolated var pendingOperations: Set<StateOperation> { Set(deltaOperations.value.keys) }
 
+    /// The operations recorded at least once since the view state was created, or since it came back into view.
+    /// A property's first value is recorded even when it equals the property's default: the map object's own
+    /// default may differ (a `GMSMarker` is tappable until told otherwise).
+    private var recordedOnce = Set<StateOperation>()
+
+    /// Makes `operation` pending, if the value behind it changed or it was never recorded. A render where
+    /// nothing changed records nothing, and `applyDelta()` then has no reason to go to the main actor
+    /// (SPEX-2946). A pending operation stays pending until `applyDelta()` has run it, so a render that is
+    /// cancelled between computing and applying loses nothing.
+    private func record(_ operation: StateOperation, changed: Bool, _ body: @escaping @MainActor @Sendable (GMSMapView?) -> Void) {
+        guard changed || recordedOnce.contains(operation) == false else { return }
+        recordedOnce.insert(operation)
+        deltaOperations.value[operation] = body
+    }
+
     nonisolated let marker = LockedObject<GMSMarker?>(value: nil)
     private nonisolated let polygons = LockedObject<[GMSPolygon]>(value: [])
+    private nonisolated let polygonStrokes = LockedObject<[GMSPolygon]>(value: [])
+    // Last applied geometry keeps both overlays reusable without reading their paths.
+    private nonisolated let appliedPolygons = LockedObject<[PolygonRings: PolygonOverlayPair]>(value: [:])
     private nonisolated let floorPlanPolygons = LockedObject<[GMSPolygon]>(value: [])
     private nonisolated let overlay2D = LockedObject<GMSGroundOverlay?>(value: nil)
     private nonisolated let infoWindowAnchorPoint = LockedObject<CGPoint?>(value: nil)
 
-    /// The area polygons and floor-plan walls on the map, read-only. For tests.
+    /// Rendered overlays inspected by the adapter tests.
+    @MainActor var modelOverlay: GMSGroundOverlay? { overlay2D.value }
     nonisolated var polygonOverlays: [GMSPolygon] { polygons.value }
     nonisolated var floorPlanOverlays: [GMSPolygon] { floorPlanPolygons.value }
+    nonisolated var polygonStrokeOverlays: [GMSPolygon] { polygonStrokes.value }
+    /// The 2D model's ground overlay, read-only. For tests.
+    nonisolated var model2DOverlay: GMSGroundOverlay? { overlay2D.value }
 
     private var is2dModelsEnabled = false
 
@@ -119,7 +141,9 @@ actor ViewState {
     var shouldShowInfoWindow: Bool = false {
         didSet {
             shouldShowInfoWindowShadow.value = shouldShowInfoWindow
-            deltaOperations.value[.infoWindow] = { [weak self] map in
+            // An open info window is asserted on every render: the map closes it by itself when the user taps
+            // elsewhere or the marker leaves the map, and nothing here hears of that.
+            record(.infoWindow, changed: oldValue != shouldShowInfoWindow || shouldShowInfoWindow) { [weak self] map in
                 if self?.shouldShowInfoWindowShadow.value ?? false, map?.selectedMarker != self?.marker.value {
                     map?.selectedMarker = self?.marker.value
                     if let anchor = self?.infoWindowAnchorPoint.value {
@@ -158,6 +182,7 @@ actor ViewState {
     var markerState: MarkerState = .undefined {
         didSet {
             markerStateShadow.value = markerState
+            guard oldValue != markerState || recordedOnce.contains(.markerVisibility) == false else { return }
             switch markerState {
             case .visibleIconLabel:
                 markerIcon = imageBundle?.both
@@ -168,8 +193,11 @@ actor ViewState {
             case .undefined, .invisible:
                 break
             }
+            // The image just changed, so the anchor has to follow it: the overlap engine drops an icon or a label
+            // through `setMarkerState`, and the anchor of the wider image would shift what is left (SPEX-2944).
+            updateMarkerAnchor()
 
-            deltaOperations.value[.markerVisibility] = { [weak self] map in
+            record(.markerVisibility, changed: true) { [weak self] map in
                 switch self?.markerStateShadow.value {
                 case .visibleIconLabel, .visibleIcon, .visibleLabel:
                     self?.marker.value?.map = map
@@ -182,13 +210,60 @@ actor ViewState {
         }
     }
 
+    /// The `markerIconPlacement` of the latest view model with an image bundle. Kept so the anchor can be worked
+    /// out again when the marker state changes between two view models.
+    private var iconPlacement: String?
+
+    /// The ground anchor of the image a marker in `state` shows: a point of the icon while the icon is shown,
+    /// the label's centre for a label alone. Nil when the state shows no image, or there is no image to anchor.
+    private func anchor(for state: MarkerState) -> CGPoint? {
+        guard let bundle = imageBundle, bundle.getSize(state: .visibleIconLabel) != nil else { return nil }
+        return switch state {
+        case .visibleIconLabel: bundle.iconAnchor(placement: iconPlacement)
+        case .visibleIcon: IconLabelBundle.fraction(forIconPlacement: iconPlacement)
+        case .visibleLabel: CGPoint(x: 0.5, y: 0.5)
+        case .undefined, .invisible: nil
+        }
+    }
+
+    /// The info window anchor of the image a marker in `state` shows: the top of the image, above the icon while
+    /// the icon and the label both show, above the middle of an icon or a label alone. Nil when `anchor(for:)` is.
+    private func infoWindowAnchor(for state: MarkerState) -> CGPoint? {
+        guard let bundle = imageBundle, anchor(for: state) != nil else { return nil }
+        return state == .visibleIconLabel ? CGPoint(x: bundle.iconAnchor(placement: nil).x, y: 0) : CGPoint(x: 0.5, y: 0)
+    }
+
+    /// Sets the ground anchor and the info window anchor for the current marker state, image bundle and icon
+    /// placement. Called when any of them changes. A state with no image keeps the anchors it had. The two are set
+    /// together: an info window anchor left on the icon-and-label image would point beside a selected marker the
+    /// overlap engine took the icon or the label from.
+    private func updateMarkerAnchor() {
+        guard let anchor = anchor(for: markerState) else { return }
+        let infoWindowAnchor = infoWindowAnchor(for: markerState)
+        infoWindowAnchorMoved = infoWindowAnchor != infoWindowAnchorPoint.value
+        infoWindowAnchorPoint.value = infoWindowAnchor
+        markerAnchor = anchor
+        infoWindowAnchorMoved = false
+    }
+
+    /// Whether `updateMarkerAnchor()` is setting another info window anchor, so `markerAnchor` records its operation
+    /// although the ground anchor stays.
+    private var infoWindowAnchorMoved = false
+
     nonisolated let markerAnchorShadow = LockedObject<CGPoint>(value: CGPoint(x: 0.5, y: 0.5))
     var markerAnchor: CGPoint = CGPoint(x: 0.5, y: 0.5) {
         didSet {
             markerAnchorShadow.value = markerAnchor
-            deltaOperations.value[.markerAnchor] = { [weak self] _ in
-                guard self?.marker.value?.groundAnchor != self?.markerAnchorShadow.value else { return }
-                self?.marker.value?.groundAnchor = self?.markerAnchorShadow.value ?? CGPoint(x: 0.5, y: 0.5)
+            // Recorded when either anchor moved: the info window anchor can change with the image while the ground
+            // anchor stays.
+            record(.markerAnchor, changed: oldValue != markerAnchor || infoWindowAnchorMoved) { [weak self] _ in
+                guard let self, let marker = self.marker.value else { return }
+                if marker.groundAnchor != self.markerAnchorShadow.value {
+                    marker.groundAnchor = self.markerAnchorShadow.value
+                }
+                if let infoWindowAnchor = self.infoWindowAnchorPoint.value, marker.infoWindowAnchor != infoWindowAnchor {
+                    marker.infoWindowAnchor = infoWindowAnchor
+                }
             }
         }
     }
@@ -197,7 +272,7 @@ actor ViewState {
     var markerPosition: CLLocationCoordinate2D? {
         didSet {
             markerPositionShadow.value = markerPosition
-            deltaOperations.value[.markerPosition] = { [weak self] _ in
+            record(.markerPosition, changed: oldValue != markerPosition) { [weak self] _ in
                 guard let markerPosition = self?.markerPositionShadow.value, self?.marker.value?.position != markerPosition else { return }
                 self?.marker.value?.position = markerPosition
             }
@@ -208,7 +283,7 @@ actor ViewState {
     var markerIcon: UIImage? {
         didSet {
             markerIconShadow.value = markerIcon
-            deltaOperations.value[.markerIcon] = { [weak self] _ in
+            record(.markerIcon, changed: oldValue !== markerIcon) { [weak self] _ in
                 guard self?.marker.value?.icon != self?.markerIconShadow.value, self?.markerIconShadow.value != nil else { return }
                 self?.marker.value?.icon = self?.markerIconShadow.value
             }
@@ -219,7 +294,7 @@ actor ViewState {
     var markerClickable: Bool = false {
         didSet {
             markerClickableShadow.value = markerClickable
-            deltaOperations.value[.markerClickable] = { [weak self] _ in
+            record(.markerClickable, changed: oldValue != markerClickable) { [weak self] _ in
                 self?.marker.value?.isTappable = self?.markerClickableShadow.value ?? false
             }
         }
@@ -230,7 +305,7 @@ actor ViewState {
     var floorPlanState: PolygonState = .undefined {
         didSet {
             floorPlanStateShadow.value = floorPlanState
-            deltaOperations.value[.floorplanVisibility] = { [weak self] map in
+            record(.floorplanVisibility, changed: oldValue != floorPlanState) { [weak self] map in
                 switch self?.floorPlanStateShadow.value {
                 case .visible:
                     for wall in self?.floorPlanPolygons.value ?? [] {
@@ -251,7 +326,7 @@ actor ViewState {
     var floorPlanStrokeColor: UIColor? {
         didSet {
             floorPlanStrokeColorShadow.value = floorPlanStrokeColor
-            deltaOperations.value[.floorplanStrokeColor] = { [weak self] _ in
+            record(.floorplanStrokeColor, changed: oldValue != floorPlanStrokeColor) { [weak self] _ in
                 for floorPlan in self?.floorPlanPolygons.value ?? [] {
                     floorPlan.strokeColor = self?.floorPlanStrokeColorShadow.value
                 }
@@ -263,7 +338,7 @@ actor ViewState {
     var floorPlanStrokeWidth: Double? {
         didSet {
             floorPlanStrokeWidthShadow.value = floorPlanStrokeWidth
-            deltaOperations.value[.floorplanStrokeWidth] = { [weak self] _ in
+            record(.floorplanStrokeWidth, changed: oldValue != floorPlanStrokeWidth) { [weak self] _ in
                 for floorPlan in self?.floorPlanPolygons.value ?? [] {
                     floorPlan.strokeWidth = CGFloat(self?.floorPlanStrokeWidthShadow.value ?? 0.0)
                 }
@@ -275,7 +350,7 @@ actor ViewState {
     var floorPlanFillColor: UIColor? {
         didSet {
             floorPlanFillColorShadow.value = floorPlanFillColor
-            deltaOperations.value[.floorplanFillColor] = { [weak self] _ in
+            record(.floorplanFillColor, changed: oldValue != floorPlanFillColor) { [weak self] _ in
                 for floorPlan in self?.floorPlanPolygons.value ?? [] {
                     floorPlan.fillColor = self?.floorPlanFillColorShadow.value
                 }
@@ -287,7 +362,7 @@ actor ViewState {
     var floorPlanGeometries: [PolygonRings]? {
         didSet {
             floorPlanGeometriesShadow.value = floorPlanGeometries ?? []
-            deltaOperations.value[.floorplanGeometry] = { [weak self] map in
+            record(.floorplanGeometry, changed: oldValue != floorPlanGeometries) { [weak self] map in
                 let upper = Double(MapOverlayZIndex.endFloorPlanRange.rawValue)
                 let lower = Double(MapOverlayZIndex.startFloorPlanRange.rawValue)
                 let zindex = (abs(upper - (self?.poiArea.value ?? 0.0)).truncatingRemainder(dividingBy: lower) + lower) - 1  // -1 to ensure it is rendered below regular polygon geometry
@@ -319,17 +394,17 @@ actor ViewState {
     var polygonState: PolygonState = .undefined {
         didSet {
             polygonStateShadow.value = polygonState
-            deltaOperations.value[.polygonVisibility] = { [weak self] map in
+            record(.polygonVisibility, changed: oldValue != polygonState) { [weak self] map in
                 for polygon in self?.polygons.value ?? [] {
                     polygon.userData = self?.id
                 }
                 switch self?.polygonStateShadow.value {
                 case .visible:
-                    for polygon in self?.polygons.value ?? [] {
+                    for polygon in (self?.polygons.value ?? []) + (self?.polygonStrokes.value ?? []) {
                         polygon.map = map
                     }
                 case .undefined, .invisible:
-                    for polygon in self?.polygons.value ?? [] {
+                    for polygon in (self?.polygons.value ?? []) + (self?.polygonStrokes.value ?? []) {
                         polygon.map = nil
                     }
                 case .none:
@@ -343,7 +418,7 @@ actor ViewState {
     var polygonFillColor: UIColor? {
         didSet {
             polygonFillColorShadow.value = polygonFillColor
-            deltaOperations.value[.polygonFillColor] = { [weak self] _ in
+            record(.polygonFillColor, changed: oldValue != polygonFillColor) { [weak self] _ in
                 for polygon in self?.polygons.value ?? [] {
                     polygon.fillColor = self?.polygonFillColorShadow.value
                 }
@@ -355,8 +430,8 @@ actor ViewState {
     var polygonStrokeColor: UIColor? {
         didSet {
             polygonStrokeColorShadow.value = polygonStrokeColor
-            deltaOperations.value[.polygonStrokeColor] = { [weak self] _ in
-                for polygon in self?.polygons.value ?? [] {
+            record(.polygonStrokeColor, changed: oldValue != polygonStrokeColor) { [weak self] _ in
+                for polygon in self?.polygonStrokes.value ?? [] {
                     polygon.strokeColor = self?.polygonStrokeColorShadow.value
                 }
             }
@@ -367,50 +442,83 @@ actor ViewState {
     var polygonStrokeWidth: Double? {
         didSet {
             polygonStrokeWidthShadow.value = polygonStrokeWidth
-            deltaOperations.value[.polygonStrokeWidth] = { [weak self] _ in
-                for polygon in self?.polygons.value ?? [] {
+            record(.polygonStrokeWidth, changed: oldValue != polygonStrokeWidth) { [weak self] _ in
+                for polygon in self?.polygonStrokes.value ?? [] {
                     polygon.strokeWidth = CGFloat(self?.polygonStrokeWidthShadow.value ?? 0.0)
                 }
             }
         }
     }
 
+    private var polygonZIndex: Int32?
     nonisolated let polygonGeometriesShadow = LockedObject<[PolygonRings]>(value: [])
     var polygonGeometries: [PolygonRings]? {
         didSet {
             polygonGeometriesShadow.value = polygonGeometries ?? []
-            deltaOperations.value[.polygonGeometry] = { [weak self] map in
-                let upper = Double(MapOverlayZIndex.endPolygonsRange.rawValue)
-                let lower = Double(MapOverlayZIndex.startPolygonsRange.rawValue)
-                let zindex = abs(upper - (self?.poiArea.value ?? 0)).truncatingRemainder(dividingBy: lower) + lower
+            let zIndex = MapOverlayZIndex.polygonZIndex(area: polygonAreaShadow.value)
+            let zIndexChanged = polygonZIndex != zIndex
+            polygonZIndex = zIndex
+            record(.polygonGeometry, changed: oldValue != polygonGeometries || zIndexChanged) { [weak self] map in
+                // The polygon's own area, not the marker's sort key: a polygon whose marker is hidden had none, and
+                // was drawn over every other area (SPEX-3073).
+                let zindex = MapOverlayZIndex.polygonZIndex(area: self?.polygonAreaShadow.value)
 
-                guard let polygonGeometries = self?.polygonGeometriesShadow.value, zindex.isFinite, zindex.isNaN == false else { return }
-                for geometry in polygonGeometries {
-                    if self?.polygons.value.contains(where: { geometry.matches($0) }) ?? true { continue }
+                guard let self else { return }
+                let geometries = self.polygonGeometriesShadow.value
+                var previous = self.appliedPolygons.value
+                var applied: [PolygonRings: PolygonOverlayPair] = [:]
+                var fills: [GMSPolygon] = []
+                var strokes: [GMSPolygon] = []
+                for geometry in geometries {
+                    guard applied[geometry] == nil else { continue }
+                    let pair: PolygonOverlayPair
+                    if let existing = previous.removeValue(forKey: geometry) {
+                        pair = existing
+                    } else {
+                        let polygon = geometry.makePolygon()
+                        polygon.fillColor = self.polygonFillColorShadow.value ?? .clear
+                        polygon.strokeWidth = 0
+                        polygon.userData = self.id
+                        polygon.isTappable = self.polygonClickableShadow.value
 
-                    let polygon = geometry.makePolygon()
+                        // Strokes sit above every area fill, without intercepting taps inside rooms.
+                        let stroke = geometry.makePolygon()
+                        stroke.fillColor = .clear
+                        stroke.strokeColor = self.polygonStrokeColorShadow.value ?? .clear
+                        stroke.strokeWidth = self.polygonStrokeWidthShadow.value ?? 0
+                        stroke.zIndex = Int32(MapOverlayZIndex.polygonStroke.rawValue)
+                        stroke.isTappable = false
+                        pair = PolygonOverlayPair(fill: polygon, stroke: stroke)
 
-                    // To avoid having the polygon briefly with its default blue color, before our logic updates it (causes flashing) - we set a transparent color here
-                    polygon.fillColor = self?.polygonFillColorShadow.value ?? .red.withAlphaComponent(0.0)
-                    polygon.strokeColor = self?.polygonStrokeColorShadow.value ?? .red.withAlphaComponent(0.0)
-                    polygon.strokeWidth = self?.polygonStrokeWidthShadow.value ?? 0.0
-                    polygon.zIndex = Int32(Int(zindex))
-                    self?.polygons.value.append(polygon)
-
-                    // In order for the updated geometry to be reflected, we need to remove/re-add the map
-                    if self?.polygonStateShadow.value.isVisible ?? false {
-                        polygon.map = map
+                        if self.polygonStateShadow.value.isVisible {
+                            polygon.map = map
+                            stroke.map = map
+                        }
                     }
+                    pair.fill.zIndex = zindex
+                    applied[geometry] = pair
+                    fills.append(pair.fill)
+                    strokes.append(pair.stroke)
                 }
+                for pair in previous.values {
+                    pair.fill.map = nil
+                    pair.stroke.map = nil
+                }
+                self.appliedPolygons.value = applied
+                self.polygons.value = fills
+                self.polygonStrokes.value = strokes
             }
         }
     }
+
+    /// The area polygon's `.polygonArea`, which orders it among the other area polygons.
+    nonisolated let polygonAreaShadow = LockedObject<Double?>(value: nil)
 
     nonisolated let polygonClickableShadow = LockedObject<Bool>(value: false)
     var polygonClickable: Bool = false {
         didSet {
             polygonClickableShadow.value = polygonClickable
-            deltaOperations.value[.polygonClickable] = { [weak self] _ in
+            record(.polygonClickable, changed: oldValue != polygonClickable) { [weak self] _ in
                 for polygon in self?.polygons.value ?? [] {
                     polygon.isTappable = self?.polygonClickableShadow.value ?? false
                 }
@@ -424,16 +532,14 @@ actor ViewState {
     private var model2DState: Model2DState = .undefined {
         didSet {
             model2DStateShadow.value = model2DState
-            if oldValue != model2DState {
-                deltaOperations.value[.model2dVisibility] = { [weak self] map in
-                    switch self?.model2DStateShadow.value {
-                    case .visible:
-                        self?.overlay2D.value?.map = map
-                    case .undefined, .invisible:
-                        self?.overlay2D.value?.map = nil
-                    case .none:
-                        return
-                    }
+            record(.model2dVisibility, changed: oldValue != model2DState) { [weak self] map in
+                switch self?.model2DStateShadow.value {
+                case .visible:
+                    self?.overlay2D.value?.map = map
+                case .undefined, .invisible:
+                    self?.overlay2D.value?.map = nil
+                case .none:
+                    return
                 }
             }
         }
@@ -443,7 +549,7 @@ actor ViewState {
     private var model2DPosition: CLLocationCoordinate2D? {
         didSet {
             model2DPositionShadow.value = model2DPosition
-            deltaOperations.value[.model2dPosition] = { [weak self] _ in
+            record(.model2dPosition, changed: oldValue != model2DPosition) { [weak self] _ in
                 guard let model2DPosition = self?.model2DPositionShadow.value, self?.overlay2D.value?.position != model2DPosition else { return }
                 self?.overlay2D.value?.position = model2DPosition
             }
@@ -454,15 +560,25 @@ actor ViewState {
     private var model2DImage: UIImage? {
         didSet {
             model2DImageShadow.value = model2DImage
-            deltaOperations.value[.model2dImage] = { [weak self] _ in
+            // Always recorded on assignment: the operation also sets the bounds, from the position and the size
+            // in metres. `computeDelta` assigns only when the image, its scale or its size in metres changed.
+            record(.model2dImage, changed: true) { [weak self] _ in
+                // The bounds give the overlay its size: built out from the model's point, then the position, the
+                // overlay's anchor in the middle of the bounds, is put back on that point. The position operation
+                // is recorded only when the point moves, so without this a new image (another zoom's scale) left
+                // the model half its size off to the north-east (SPEX-2946).
                 var bounds: GMSCoordinateBounds?
-                if let model2DSouthWest = self?.model2DPositionShadow.value {
-                    let model2DSouthEast = GMSGeometryOffset(model2DSouthWest, self?.model2DWidthMeters.value ?? 0, 90)
-                    let model2DNorthEast = GMSGeometryOffset(model2DSouthEast, self?.model2DHeightMeters.value ?? 0, 0)
-                    bounds = GMSCoordinateBounds(coordinate: model2DSouthWest, coordinate: model2DNorthEast)
+                let point = self?.model2DPositionShadow.value
+                if let point {
+                    let east = GMSGeometryOffset(point, self?.model2DWidthMeters.value ?? 0, 90)
+                    let northEast = GMSGeometryOffset(east, self?.model2DHeightMeters.value ?? 0, 0)
+                    bounds = GMSCoordinateBounds(coordinate: point, coordinate: northEast)
                 }
 
                 self?.overlay2D.value?.bounds = bounds
+                if let point {
+                    self?.overlay2D.value?.position = point
+                }
                 self?.overlay2D.value?.icon = self?.model2DImageShadow.value
 
                 let upper = Double(MapOverlayZIndex.endModel2DRange.rawValue)
@@ -477,10 +593,8 @@ actor ViewState {
     private var model2DBearing: Double? {
         didSet {
             model2DBearingShadow.value = model2DBearing
-            if oldValue != model2DBearing {
-                deltaOperations.value[.model2dBearing] = { [weak self] _ in
-                    self?.overlay2D.value?.bearing = self?.model2DBearingShadow.value ?? 0.0
-                }
+            record(.model2dBearing, changed: oldValue != model2DBearing) { [weak self] _ in
+                self?.overlay2D.value?.bearing = self?.model2DBearingShadow.value ?? 0.0
             }
         }
     }
@@ -489,7 +603,7 @@ actor ViewState {
     var model2DClickable: Bool = false {
         didSet {
             model2DClickableShadow.value = model2DClickable
-            deltaOperations.value[.model2dClickable] = { [weak self] _ in
+            record(.model2dClickable, changed: oldValue != model2DClickable) { [weak self] _ in
                 self?.overlay2D.value?.isTappable = self?.model2DClickableShadow.value ?? false
             }
         }
@@ -520,6 +634,12 @@ actor ViewState {
 
     private var latestModel: (any MPViewModel)?
 
+    /// What the current `model2DImage` was scaled from.
+    private var model2DSource: Model2DSource?
+
+    /// What the current `imageBundle` was drawn from.
+    private var imageBundleInputs: IconLabelBundleInputs?
+
     /// Image roles ("marker icon", "2D model") for which a malformed asset has
     /// already been logged, so a persistently-bad backend image is reported once
     /// rather than every render. Cleared when the asset becomes valid or is
@@ -533,7 +653,9 @@ actor ViewState {
         self.latestModel = viewModel
 
         marker.value = GMSMarker(position: CLLocationCoordinate2D(latitude: 0, longitude: 0))
-        marker.value?.zIndex = Int32(MapOverlayZIndex.startMarkerOverlay.rawValue)
+        // Clusters stay below selected and highlighted locations, including icon-only markers.
+        let clusterOffset = viewModel.id.hasPrefix("MPCluster+") ? -1 : 0
+        marker.value?.zIndex = Int32(MapOverlayZIndex.startMarkerOverlay.rawValue + clusterOffset)
         overlay2D.value = GMSGroundOverlay(bounds: nil, icon: nil)
         polygons.value = [GMSPolygon]()
 
@@ -544,14 +666,29 @@ actor ViewState {
         overlay2D.value?.userData = id
     }
 
-    func calculateMarkerAnchor(markerSize: Double, iconSize: Double, anchor: Double) -> Double {
-        (iconSize * anchor) / markerSize
-    }
+    /// False from the moment the view state left the view until a view model brings it back. Leaving the view
+    /// releases the images once, not on every render the view state stays cached for.
+    private var isInView = true
 
     /// If the view state is no longer in view, it may still be cached - but we remove the marker icon, to ease the memory load on the Maps SDK
-    func setMarkedAsNoLongerInView() {
+    ///
+    /// The marker is taken off the map with its icon: a marker on the map with no icon shows Google's red pin.
+    /// The 2D model stays where it is, with no image. This runs on the map here, and not as pending operations,
+    /// because the renderer applies those only for the view states in view, and the general icon operation
+    /// never applies a nil icon (SPEX-2945). The next `computeDelta` puts both back.
+    func setMarkedAsNoLongerInView() async {
+        guard isInView else { return }
+        isInView = false
         self.markerIcon = nil
         self.model2DImage = nil
+        model2DSource = nil
+        let marker = marker
+        let overlay2D = overlay2D
+        await MainActor.run {
+            marker.value?.map = nil
+            marker.value?.icon = nil
+            overlay2D.value?.icon = nil
+        }
     }
 
     /// Computes the set of state operations required to have the view state's properties reflect those in the view model.
@@ -559,7 +696,11 @@ actor ViewState {
     /// whether the value has changed - and a function is created to accommodate this change property and reflect the changes on corresponding map feature.
     func computeDelta(newModel: any MPViewModel, cameraZoom: Double) {
         lastTimeTag = CFAbsoluteTimeGetCurrent()
-        deltaOperations.value.removeAll()
+        if isInView == false {
+            // Back in view: the marker is off the map and the images are gone, so everything is recorded again.
+            recordedOnce.removeAll()
+            isInView = true
+        }
 
         // Skip malformed backend images instead of letting one bad asset break the
         // render: a marker icon / 2D-model image that decoded to a degenerate size
@@ -589,6 +730,7 @@ actor ViewState {
             if let strokeWidth = newModel.polygonStrokeWidth {
                 polygonStrokeWidth = strokeWidth
             }
+            polygonAreaShadow.value = newModel.polygon?.properties[.polygonArea] as? Double
             polygonGeometries = newModel.polygonGeometries
             polygonClickable = newModel.polygon?.properties[.clickable] as? Bool ?? false
         }
@@ -622,11 +764,14 @@ actor ViewState {
                                 0.1
                             }
 
-                        let newMaxDimension = max(image.size.width, image.size.height) * CGFloat(scaleFactor)
-
-                        let scaledImage = image.downSize(to: newMaxDimension)
-
-                        model2DImage = scaledImage
+                        // Scaling makes a new image every time, so it is done only when what it is made from
+                        // changed. The size in metres is part of that: the image operation sets the bounds.
+                        let source = Model2DSource(image: image, scaleFactor: scaleFactor, widthMeters: bundle.widthMeters, heightMeters: bundle.heightMeters)
+                        if source != model2DSource || model2DImage == nil {
+                            let newMaxDimension = max(image.size.width, image.size.height) * CGFloat(scaleFactor)
+                            model2DImage = image.downSize(to: newMaxDimension)
+                            model2DSource = source
+                        }
                     }
 
                     model2dBundle = bundle
@@ -661,7 +806,17 @@ actor ViewState {
 
     private func computeMarkerState(newModel: any MPViewModel) {
         if markerState.isVisible || markerState == .undefined {
-            if let bundle = newModel.iconLabelBundle {
+            // Drawing the label and the icon-and-label image makes new images every time, so it is done only when
+            // what they are drawn from changed. The same images then mean the same marker icon (SPEX-2946).
+            let inputs = newModel.iconLabelBundleInputs
+            let bundle: IconLabelBundle?
+            if inputs == imageBundleInputs, let imageBundle {
+                bundle = imageBundle
+            } else {
+                bundle = newModel.iconLabelBundle
+                imageBundleInputs = bundle == nil ? nil : inputs
+            }
+            if let bundle {
                 if let image = bundle.both {
                     markerIcon = image
                 }
@@ -676,83 +831,17 @@ actor ViewState {
                     forceRender.value = false
                 }
 
-                if let size = bundle.getSize(state: .visibleIconLabel) {
-                    let anchorX = calculateMarkerAnchor(markerSize: size.width, iconSize: bundle.iconSize.width, anchor: 0.5)
-
-                    if markerState.isIconVisible, markerState.isLabelVisible {
-                        markerAnchor = CGPoint(x: anchorX, y: 0.5)
-                        infoWindowAnchorPoint.value = CGPoint(x: anchorX, y: 0)
-                        // The state is read here, on the actor, and only the decision travels to the main actor.
-                        let reassertAnchor = newModel.marker?.properties[.isCollidable] as? Bool == false && (markerState.isLabelVisible || markerState.isIconVisible)
-                        if reassertAnchor {
-                            let anchorPoint = infoWindowAnchorPoint
-                            Task { @MainActor in anchorPoint.value = CGPoint(x: anchorX, y: 0) }
-                        }
-                    } else if markerState.isIconVisible {
-                        markerAnchor = CGPoint(x: 0.5, y: 0.5)
-                    } else if markerState.isLabelVisible {
-                        markerAnchor = CGPoint(x: 0.5, y: 0.5)
-                    }
-
-                    if markerState.isIconVisible, markerState.isLabelVisible {
-                        let marker = marker
-                        Task { @MainActor in marker.value?.infoWindowAnchor = CGPoint(x: anchorX, y: 0) }
-
-                        if let iconPlacement = newModel.marker?.properties[.markerIconPlacement] as? String,
-                            let labelPlacement = newModel.marker?.properties[.labelAnchor] as? String
-                        {
-                            switch iconPlacement {
-                            case "bottom":
-                                switch labelPlacement {
-                                case "top":
-                                    markerAnchor = CGPoint(x: 0.5, y: ratio(a: labelSize.height, b: iconSize.height))
-                                default:
-                                    markerAnchor = CGPoint(x: anchorX, y: 1.0)
-                                }
-                            case "top":
-                                markerAnchor = CGPoint(x: anchorX, y: 0.0)
-                            case "left":
-                                markerAnchor = CGPoint(x: 0.0, y: 0.5)
-                            case "right":
-                                markerAnchor = CGPoint(x: anchorX * 2, y: 0.5)
-                            case "center":
-                                fallthrough
-                            default:
-                                markerAnchor = CGPoint(x: anchorX, y: 0.5)
-                            }
-                        }
-                    } else if markerState.isIconVisible {
-                        let marker = marker
-                        Task { @MainActor in marker.value?.infoWindowAnchor = CGPoint(x: 0.5, y: 0) }
-
-                        if let iconPlacement = newModel.marker?.properties[.markerIconPlacement] as? String {
-                            switch iconPlacement {
-                            case "bottom":
-                                markerAnchor = CGPoint(x: 0.5, y: 1.0)
-                            case "top":
-                                markerAnchor = CGPoint(x: 0.5, y: 0.0)
-                            case "left":
-                                markerAnchor = CGPoint(x: 0.0, y: 0.5)
-                            case "right":
-                                markerAnchor = CGPoint(x: 1.0, y: 0.5)
-                            case "center":
-                                fallthrough
-                            default:
-                                markerAnchor = CGPoint(x: 0.5, y: 0.5)
-                            }
-                        }
-                    }
-                }
+                // The state was set before this bundle and placement were known, so the anchor is worked out again
+                // here. It is a point of the icon, wherever the label put the icon in the image (SPEX-2943).
+                // The info window anchor is worked out with it, at the top of the image (SPEX-2944).
+                iconPlacement = newModel.marker?.properties[.markerIconPlacement] as? String
+                updateMarkerAnchor()
             }
             markerPosition = newModel.markerPosition
             if let area = newModel.marker?.properties[.markerGeometryArea] {
                 poiArea.value = area as? Double ?? 0.0
             }
         }
-    }
-
-    private func ratio(a: Double, b: Double) -> Double {
-        min(a, b) / max(a, b)
     }
 
     /// Executes the set of state operations, computed to "catch up" with the state of the latest view model
@@ -781,7 +870,9 @@ actor ViewState {
             .model2dClickable,
         ]
 
+        // Taken, not copied: what runs below is no longer pending. Anything recorded while it runs stays.
         let pending = deltaOperations.value
+        deltaOperations.value.removeAll()
         let operations = renderOperationsInOrder.compactMap { pending[$0] }
         guard operations.isEmpty == false else { return }
         let map = self.map
@@ -801,13 +892,39 @@ actor ViewState {
         marker.value?.map = nil
         overlay2D.value?.icon = nil
         overlay2D.value?.map = nil
-        for polygon in polygons.value {
+        for polygon in polygons.value + polygonStrokes.value {
             polygon.map = nil
         }
         for polygon in floorPlanPolygons.value {
             polygon.map = nil
         }
         deltaOperations.value.removeAll()
+    }
+}
+
+/// What a view state's 2D model image is made from: the source image by identity, the zoom's scale factor, and
+/// the size in metres its bounds come from.
+struct Model2DSource: Equatable {
+    let image: UIImage
+    let scaleFactor: Double
+    let widthMeters: Double
+    let heightMeters: Double
+
+    static func == (lhs: Model2DSource, rhs: Model2DSource) -> Bool {
+        lhs.image === rhs.image && lhs.scaleFactor == rhs.scaleFactor && lhs.widthMeters == rhs.widthMeters && lhs.heightMeters == rhs.heightMeters
+    }
+}
+
+/// Everything `MPViewModel.iconLabelBundle` draws from: the icon by identity, the label's text and style, and
+/// the side the label goes on. Two view models with equal inputs give the same images.
+struct IconLabelBundleInputs: Equatable {
+    let icon: UIImage?
+    let label: String?
+    let labelAnchor: String?
+    let labelStyle: [String]
+
+    static func == (lhs: IconLabelBundleInputs, rhs: IconLabelBundleInputs) -> Bool {
+        lhs.icon === rhs.icon && lhs.label == rhs.label && lhs.labelAnchor == rhs.labelAnchor && lhs.labelStyle == rhs.labelStyle
     }
 }
 
@@ -824,15 +941,25 @@ final class Model2DBundle: Sendable {
     }
 }
 
+private struct PolygonOverlayPair {
+    let fill: GMSPolygon
+    let stroke: GMSPolygon
+}
+
 /// One polygon of a feature's geometry, as Google Maps draws it: its outline and the holes cut out of it.
 ///
 /// A GeoJSON polygon is a list of rings, the first its outline and the rest its holes. Each polygon of a
 /// `Polygon` or `MultiPolygon` feature becomes one of these, so a hole is cut out of its polygon rather than drawn
 /// as a filled polygon of its own (SPEX-3031).
-struct PolygonRings {
+struct PolygonRings: Hashable {
+    /// The same rings: the same outline and the same holes, in order, by encoded path.
+    static func == (lhs: PolygonRings, rhs: PolygonRings) -> Bool { lhs.encoded == rhs.encoded }
+
+    func hash(into hasher: inout Hasher) { hasher.combine(encoded) }
+
     let outer: GMSPath
     let holes: [GMSPath]
-    /// The outline then the holes, encoded once: what `matches` compares.
+    /// The outline then the holes, encoded once for comparison and overlay lookup.
     private let encoded: [String]
 
     /// The polygons of a `Polygon` or `MultiPolygon` geometry, one per polygon. Empty for any other geometry, and
@@ -883,6 +1010,8 @@ final class IconLabelBundle: Sendable {
     let iconSize: CGSize
     let labelSize: CGSize
     let both: UIImage?
+    /// Where the icon is drawn inside `both`. With no label, `both` is the icon and this is its whole area.
+    let iconFrame: CGRect
 
     required init(icon: UIImage?, label: UIImage?, labelPosition: MPLabelPosition = .right) {
         self.icon = icon
@@ -890,6 +1019,67 @@ final class IconLabelBundle: Sendable {
         iconSize = icon?.size ?? CGSize.zero
         labelSize = label?.size ?? CGSize.zero
         both = Self.compile(icon: icon, label: label, position: labelPosition)
+        if let icon, let label {
+            iconFrame = Self.layout(icon: icon.size, label: label.size, position: labelPosition).icon
+        } else {
+            iconFrame = CGRect(origin: .zero, size: iconSize)
+        }
+    }
+
+    /// The ground anchor of the icon-and-label image: the point of the icon that `placement` names, as a fraction
+    /// of the image. The centre of the image when there is no icon or no image to measure.
+    func iconAnchor(placement: String?) -> CGPoint {
+        guard icon != nil, let size = both?.size, size.width > 0, size.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
+        let fraction = Self.fraction(forIconPlacement: placement)
+        return CGPoint(
+            x: (iconFrame.minX + fraction.x * iconFrame.width) / size.width,
+            y: (iconFrame.minY + fraction.y * iconFrame.height) / size.height)
+    }
+
+    /// The point of an icon that a `markerIconPlacement` names, as a fraction of the icon. Its centre for
+    /// "center", no placement, or one that is not known.
+    static func fraction(forIconPlacement placement: String?) -> CGPoint {
+        switch placement {
+        case "bottom": CGPoint(x: 0.5, y: 1.0)
+        case "top": CGPoint(x: 0.5, y: 0.0)
+        case "left": CGPoint(x: 0.0, y: 0.5)
+        case "right": CGPoint(x: 1.0, y: 0.5)
+        default: CGPoint(x: 0.5, y: 0.5)
+        }
+    }
+
+    /// Where the icon and the label go in the image that holds both, and the size of that image. `compile` draws
+    /// from it and `iconFrame` is read from it, so the anchor cannot disagree with the drawing.
+    private static func layout(icon: CGSize, label: CGSize, position: MPLabelPosition) -> (size: CGSize, icon: CGRect, label: CGRect) {
+        let respectDistance = CGFloat(3)
+        let size: CGSize
+        let iconOrigin: CGPoint
+        let labelOrigin: CGPoint
+        switch position {
+        case .top, .bottom:
+            size = CGSize(width: max(icon.width, label.width), height: icon.height + label.height + respectDistance)
+            let iconX = (size.width - icon.width) / 2
+            let labelX = (size.width - label.width) / 2
+            if position == .top {
+                iconOrigin = CGPoint(x: iconX, y: label.height + respectDistance)
+                labelOrigin = CGPoint(x: labelX, y: 0)
+            } else {
+                iconOrigin = CGPoint(x: iconX, y: 0)
+                labelOrigin = CGPoint(x: labelX, y: icon.height + respectDistance)
+            }
+        case .left, .right:
+            size = CGSize(width: icon.width + label.width + respectDistance, height: max(icon.height, label.height))
+            let iconY = (size.height - icon.height) / 2
+            let labelY = (size.height - label.height) / 2
+            if position == .left {
+                iconOrigin = CGPoint(x: label.width + respectDistance, y: iconY)
+                labelOrigin = CGPoint(x: 0, y: labelY)
+            } else {
+                iconOrigin = CGPoint(x: 0, y: iconY)
+                labelOrigin = CGPoint(x: icon.width + respectDistance, y: labelY)
+            }
+        }
+        return (size, CGRect(origin: iconOrigin, size: icon), CGRect(origin: labelOrigin, size: label))
     }
 
     func getSize(state: MarkerState) -> CGSize? {
@@ -908,7 +1098,6 @@ final class IconLabelBundle: Sendable {
     }
 
     private static func compile(icon: UIImage?, label: UIImage?, position: MPLabelPosition) -> UIImage? {
-        let respectDistance = CGFloat(3)
         let format = UIGraphicsImageRendererFormat.preferred()
         format.opaque = false  // true = no alpha channel, for debugging
 
@@ -917,36 +1106,13 @@ final class IconLabelBundle: Sendable {
             return icon ?? label
         }
 
-        let box: CGRect
-        switch position {
-        case .top, .bottom:
-            let width = max(icon.size.width, label.size.width)
-            let height = icon.size.height + label.size.height + respectDistance
-            box = CGRect(x: 0, y: 0, width: width, height: height)
-        case .left, .right:
-            let width = icon.size.width + label.size.width + respectDistance
-            let height = max(icon.size.height, label.size.height)
-            box = CGRect(x: 0, y: 0, width: width, height: height)
-        }
+        let layout = layout(icon: icon.size, label: label.size, position: position)
+        guard layout.size != .zero else { return nil }
 
-        guard box.size != .zero else { return nil }
-
-        let renderer = UIGraphicsImageRenderer(size: box.size, format: format)
+        let renderer = UIGraphicsImageRenderer(size: layout.size, format: format)
         return renderer.image { _ in
-            switch position {
-            case .top:
-                icon.draw(at: CGPoint(x: (box.width - icon.size.width) / 2, y: label.size.height + respectDistance))
-                label.draw(at: CGPoint(x: (box.width - label.size.width) / 2, y: 0))
-            case .bottom:
-                icon.draw(at: CGPoint(x: (box.width - icon.size.width) / 2, y: 0))
-                label.draw(at: CGPoint(x: (box.width - label.size.width) / 2, y: icon.size.height + respectDistance))
-            case .left:
-                icon.draw(at: CGPoint(x: label.size.width + respectDistance, y: (box.height - icon.size.height) / 2))
-                label.draw(at: CGPoint(x: 0, y: (box.height - label.size.height) / 2))
-            case .right:
-                icon.draw(at: CGPoint(x: 0, y: (box.height - icon.size.height) / 2))
-                label.draw(at: CGPoint(x: icon.size.width + respectDistance, y: (box.height - label.size.height) / 2))
-            }
+            icon.draw(at: layout.icon.origin)
+            label.draw(at: layout.label.origin)
         }
     }
 }
@@ -1097,6 +1263,18 @@ extension MPViewModel {
         }
 
         return IconLabelBundle(icon: iconImage, label: labelImage, labelPosition: labelPosition)
+    }
+
+    /// What `iconLabelBundle` draws from. Keep in step with `iconLabelBundle` and `computedLabelImage`: a property
+    /// read there and missing here would leave a stale image on the map.
+    var iconLabelBundleInputs: IconLabelBundleInputs {
+        let properties = marker?.properties
+        let styleKeys: [MPModelPropertyKey] = [.labelSize, .labelFont, .labelColor, .labelOpacity, .labelHaloWidth, .labelHaloColor, .labelHaloBlur, .labelMaxWidth]
+        return IconLabelBundleInputs(
+            icon: validIconImage,
+            label: properties?[.markerLabel] as? String,
+            labelAnchor: properties?[.labelAnchor] as? String,
+            labelStyle: styleKeys.map { key in properties?[key].map { String(describing: $0) } ?? "" })
     }
 
     // MARK: 2D Model

@@ -81,107 +81,30 @@ actor OverlapEngine {
     /// Here we know that a collision has happened between two entries (and their underlying view states), so we remove them from the rtree -
     /// make the necessary state mutations to resolve the conflict - and re-add them to the rtree (in order to update their hitbox representation).
     private func resolveCollision(winnerEntry: Entry, loserEntry: Entry, overlapPolicy: MPCollisionHandling) async {
+        guard let winner = winnerEntry.viewState, let loser = loserEntry.viewState else { return }
+        guard !(winner.forceRender.value == true && loser.forceRender.value == true) else { return }
+
         await removeEntry(entry: winnerEntry)
         await removeEntry(entry: loserEntry)
 
+        // Give the loser a chance to keep its remaining component before measuring the remaining overlap.
         switch overlapPolicy {
-        case .removeIconFirst:
-            await removeIconFirst(winnerState: winnerEntry.viewState, loserState: loserEntry.viewState)
-        case .removeLabelFirst:
-            await removeLabelFirst(winnerState: winnerEntry.viewState, loserState: loserEntry.viewState)
-        case .removeIconAndLabel:
-            await removeIconAndLabel(winnerState: winnerEntry.viewState, loserState: loserEntry.viewState)
+        case .removeIconFirst where await loser.markerState.isLabelVisible:
+            await loser.setMarkerState(state: .visibleLabel)
+        case .removeLabelFirst where await loser.markerState.isIconVisible:
+            await loser.setMarkerState(state: .visibleIcon)
         default:
             break
         }
 
+        if let winnerBounds = await winner.bounds, let loserBounds = await loser.bounds,
+            winnerBounds.intersects(with: loserBounds, byAtLeast: intersectionThreshold)
+        {
+            await loser.setMarkerState(state: .invisible)
+        }
+
         await addEntry(entry: winnerEntry)
         await addEntry(entry: loserEntry)
-    }
-
-    private func removeIconAndLabel(winnerState: ViewState, loserState: ViewState) async {
-        let winner = await winnerState.bounds ?? CGRect(x: -1000, y: -1000, width: 1, height: 1)
-        let loser = await loserState.bounds ?? CGRect(x: -2000, y: -2000, width: 1, height: 1)
-        if winner.intersects(with: loser, byAtLeast: intersectionThreshold) {
-            if loserState.forceRender.value == true && winnerState.forceRender.value == true { return }
-            await winnerState.setMarkerState(state: .invisible)
-        }
-    }
-
-    /// Remove the icon(s) first, to attempt to resolve the collision - if that isn't enough, remove label(s)
-    private func removeIconFirst(winnerState: ViewState, loserState: ViewState) async {
-        var winner = await winnerState.bounds ?? CGRect(x: -1000, y: -1000, width: 1, height: 1)
-        var loser = await loserState.bounds ?? CGRect(x: -2000, y: -2000, width: 1, height: 1)
-        let winnerHasLabel = await winnerState.markerState.isLabelVisible
-        let loserHasLabel = await loserState.markerState.isLabelVisible
-
-        let winnersOriginalState = await winnerState.markerState
-        let losersOriginalState = await loserState.markerState
-
-        // Attempt to remove the loser's icon
-        if loserHasLabel {
-            await loserState.setMarkerState(state: .visibleLabel)
-        }
-        loser = await loserState.bounds ?? CGRect(x: -2000, y: -2000, width: 1, height: 1)
-
-        // Check if that solved the collision
-        if winner.intersects(with: loser, byAtLeast: intersectionThreshold) {
-            // Revert the loser, we will try to attempt solving the collision by tweaking the winner instaed
-            await loserState.setMarkerState(state: losersOriginalState)
-            loser = await loserState.bounds ?? CGRect(x: -2000, y: -2000, width: 1, height: 1)
-
-            // Attempt to remove the winner's label
-            if winnerHasLabel {
-                await winnerState.setMarkerState(state: .visibleLabel)
-            }
-
-            winner = await winnerState.bounds ?? CGRect(x: -1000, y: -1000, width: 1, height: 1)
-
-            // Check if that solved the collision
-            if winner.intersects(with: loser, byAtLeast: intersectionThreshold) {
-                // If not, pick the nuclear option and kill the loser
-                await winnerState.setMarkerState(state: winnersOriginalState)
-                await loserState.setMarkerState(state: .invisible)
-            }
-        }
-    }
-
-    /// Remove the label(s) first, to attempt to resolve the collision - if that isn't enough, remove icons(s)
-    private func removeLabelFirst(winnerState: ViewState, loserState: ViewState) async {
-        var winner = await winnerState.bounds ?? CGRect(x: -1000, y: -1000, width: 1, height: 1)
-        var loser = await loserState.bounds ?? CGRect(x: -2000, y: -2000, width: 1, height: 1)
-        let winnerHasIcon = await winnerState.markerState.isIconVisible
-        let loserHasIcon = await loserState.markerState.isIconVisible
-
-        let winnersOriginalState = await winnerState.markerState
-        let losersOriginalState = await loserState.markerState
-
-        // Attempt to remove the loser's label
-        if loserHasIcon {
-            await loserState.setMarkerState(state: .visibleIcon)
-        }
-        loser = await loserState.bounds ?? CGRect(x: -2000, y: -2000, width: 1, height: 1)
-
-        // Check if that solved the collision
-        if winner.intersects(with: loser, byAtLeast: intersectionThreshold) {
-            // Revert the loser, we will try to attempt solving the collision by tweaking the winner instaed
-            await loserState.setMarkerState(state: losersOriginalState)
-            loser = await loserState.bounds ?? CGRect(x: -2000, y: -2000, width: 1, height: 1)
-
-            // Attempt to remove the winner's label
-            if winnerHasIcon {
-                await winnerState.setMarkerState(state: .visibleIcon)
-            }
-
-            winner = await winnerState.bounds ?? CGRect(x: -1000, y: -1000, width: 1, height: 1)
-
-            // Check if that solved the collision
-            if winner.intersects(with: loser, byAtLeast: intersectionThreshold) {
-                // If not, pick the nuclear option and kill the loser
-                await winnerState.setMarkerState(state: winnersOriginalState)
-                await loserState.setMarkerState(state: .invisible)
-            }
-        }
     }
 
     func addEntry(entry: Entry) async {

@@ -27,6 +27,9 @@ actor Renderer {
     /// `GoogleMapProviderConcurrencyTests` can prove its renders really create and destroy view states.
     var liveViewStateIds: Set<String> { Set(views.keys) }
 
+    /// Test instrumentation: the view state kept for a model id, in view or cached. Read-only.
+    func viewState(for id: String) -> ViewState? { views[id] }
+
     private let overlapEngine = OverlapEngine()
 
     // Renders are serialized one layer up, in `GoogleMapProvider.setViewModels`,
@@ -119,7 +122,8 @@ actor Renderer {
                 views[id] = nil
             }
 
-            // Let the view model know that it is not visualized required atm.
+            // Let the view model know that it is not visualized required atm. It releases its images on the map
+            // itself: stage 4 applies deltas only for the view states in view.
             if let view = views[id] {
                 await view.setMarkedAsNoLongerInView()
             }

@@ -3,7 +3,9 @@ import Foundation
 import MapsIndoorsCore
 
 class GMTileProvider: GMSTileLayer {
-    required init(provider: MPTileProvider) {
+    /// `nil` for a venue without tiles: no tile layer, so Google asks for no tiles (SPEX-3065).
+    required init?(provider: MPTileProvider) {
+        guard provider.templateUrl() != nil else { return nil }
         _tileProvider = provider
         super.init()
         tileSize = Int(provider.tileSize())

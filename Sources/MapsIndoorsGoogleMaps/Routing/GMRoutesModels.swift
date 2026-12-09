@@ -199,7 +199,7 @@ struct GMRouteMatrixElement: Decodable {
 // these.
 
 /// Parses a Routes API protobuf-JSON duration ("3600s") into seconds.
-func GMRoutesDurationSeconds(_ duration: String?) -> Double {
+func gmRoutesDurationSeconds(_ duration: String?) -> Double {
     guard let duration, duration.hasSuffix("s") else { return 0 }
     return Double(duration.dropLast()) ?? 0
 }
@@ -226,7 +226,7 @@ extension GMRoutesLeg {
     var asLegacyLeg: GoogleLeg {
         GoogleLeg(
             distance: GoogleDistance(text: nil, value: distanceMeters ?? 0),
-            duration: GoogleDistance(text: nil, value: GMRoutesDurationSeconds(duration)),
+            duration: GoogleDistance(text: nil, value: gmRoutesDurationSeconds(duration)),
             endAddress: nil,
             endLocation: endLocation?.asLegacyCoordinate,
             startAddress: nil,
@@ -245,7 +245,7 @@ extension GMRoutesStep {
     var asLegacyStep: GoogleStep {
         GoogleStep(
             distance: GoogleDistance(text: nil, value: distanceMeters ?? 0),
-            duration: GoogleDistance(text: nil, value: GMRoutesDurationSeconds(staticDuration)),
+            duration: GoogleDistance(text: nil, value: gmRoutesDurationSeconds(staticDuration)),
             endLocation: endLocation?.asLegacyCoordinate,
             htmlInstructions: navigationInstruction?.instructions,
             // An absent polyline becomes an empty encoding, which the legacy
@@ -279,14 +279,14 @@ extension GMRoutesTransitDetails {
             arrival_time: GoogleTime(
                 text: localizedValues?.arrivalTime?.time?.text ?? "",
                 time_zone: localizedValues?.arrivalTime?.timeZone ?? "",
-                value: GMRoutesEpochSeconds(stopDetails?.arrivalTime)),
+                value: gmRoutesEpochSeconds(stopDetails?.arrivalTime)),
             departure_stop: GoogleLocation(
                 location: stopDetails?.departureStop?.location?.asLegacyCoordinate ?? GoogleCoordinate(lat: nil, lng: nil),
                 name: stopDetails?.departureStop?.name ?? ""),
             departure_time: GoogleTime(
                 text: localizedValues?.departureTime?.time?.text ?? "",
                 time_zone: localizedValues?.departureTime?.timeZone ?? "",
-                value: GMRoutesEpochSeconds(stopDetails?.departureTime)),
+                value: gmRoutesEpochSeconds(stopDetails?.departureTime)),
             headsign: headsign ?? "",
             line: GoogleTransitLine(
                 agencies: (transitLine?.agencies ?? []).map { GoogleTransitAgency(name: $0.name ?? "", url: $0.uri ?? "") },
@@ -304,8 +304,8 @@ extension GMRoutesTransitDetails {
 // per-call mutation), so the two variants are created once and shared.
 // SAFETY: ISO8601DateFormatter is documented thread-safe, and neither instance is mutated after this
 // initialiser runs; `nonisolated(unsafe)` records that the sharing is deliberate rather than an oversight.
-nonisolated(unsafe) private let GMRoutesISO8601Formatter = ISO8601DateFormatter()
-nonisolated(unsafe) private let GMRoutesISO8601FractionalFormatter: ISO8601DateFormatter = {
+nonisolated(unsafe) private let gmRoutesISO8601Formatter = ISO8601DateFormatter()
+nonisolated(unsafe) private let gmRoutesISO8601FractionalFormatter: ISO8601DateFormatter = {
     let formatter = ISO8601DateFormatter()
     // Some responses carry fractional seconds, which the default options reject.
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -313,12 +313,12 @@ nonisolated(unsafe) private let GMRoutesISO8601FractionalFormatter: ISO8601DateF
 }()
 
 /// Parses an RFC 3339 timestamp into epoch seconds (the legacy transit time format).
-func GMRoutesEpochSeconds(_ rfc3339: String?) -> Int {
+func gmRoutesEpochSeconds(_ rfc3339: String?) -> Int {
     guard let rfc3339 else { return 0 }
-    if let date = GMRoutesISO8601Formatter.date(from: rfc3339) {
+    if let date = gmRoutesISO8601Formatter.date(from: rfc3339) {
         return Int(date.timeIntervalSince1970)
     }
-    return Int(GMRoutesISO8601FractionalFormatter.date(from: rfc3339)?.timeIntervalSince1970 ?? 0)
+    return Int(gmRoutesISO8601FractionalFormatter.date(from: rfc3339)?.timeIntervalSince1970 ?? 0)
 }
 
 extension [GMRouteMatrixElement] {
@@ -338,7 +338,7 @@ extension [GMRouteMatrixElement] {
             else { continue }
             grid[row][column] = GoogleMatrixElement(
                 distance: GoogleMatrixDistance(text: nil, value: element.distanceMeters ?? 0),
-                duration: GoogleMatrixDistance(text: nil, value: GMRoutesDurationSeconds(element.duration)),
+                duration: GoogleMatrixDistance(text: nil, value: gmRoutesDurationSeconds(element.duration)),
                 status: element.condition == "ROUTE_EXISTS" ? "OK" : "ZERO_RESULTS")
         }
 
